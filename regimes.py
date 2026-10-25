@@ -7,6 +7,7 @@ from abc import ABC as interface
 from collections import namedtuple
 
 import numpy as np
+import argparse
 import torch
 
 import util_data
@@ -407,6 +408,32 @@ def make_signatures(z, y=None, window_nsample=16):
     return np.stack(sigs), np.stack(labels) if y is not None else None
 
 
+def make_args_parser():
+    parser = argparse.ArgumentParser(description='regimes: identifying dynamical regimes from data')
+
+    # --! time series
+    parser.add_argument('--window_ndim', type=int, required=True, help='number of dimensions in time series')
+    parser.add_argument('--nwindow', type=int, required=True, help='number of windows in time series')
+    parser.add_argument('--window_nsample', type=int, required=True, help='number of samples in time series window')
+    parser.add_argument('--past_nsample', type=int, required=True, help='number of samples in past window')
+    parser.add_argument('--future_nsample', type=int, required=True, help='number of samples in future window')
+
+    # --! learning representation
+    parser.add_argument('--latent_ndim', type=int, required=True, help='number of dimensions in latent representation')
+    parser.add_argument('--cov_nsample', type=int, required=True, help='number of samples in covariance half-window w')
+    parser.add_argument('--cls_nsample', type=int, required=True, help='number of samples in classification half-window r')
+
+    # --! training
+    parser.add_argument('--batch_size', type=int, required=False, default=256, help='training batch size')
+    parser.add_argument('--learning_rate', type=float, required=False, default=0.001, help='learning rate during training')
+    parser.add_argument('--nepoch', type=int, required=False, default=100, help='number of training epochs')
+    parser.add_argument('--temp_lag', type=int, required=False, default=5, help='temporal lag tau of slow coordinate s')
+    parser.add_argument('--alpha', type=float, required=False, default=0.1, help='hyperparameter for slow loss')
+    parser.add_argument('--beta', type=float, required=False, default=0.01, help='hyperparameter for variance loss')
+
+    return parser
+
+
 model_output = namedtuple('model_output', ['embed', 'sig', 'score'])
 
 
@@ -415,11 +442,11 @@ class model(torch.nn.Module):
     def __init__(self, args):
         super().__init__()
 
-        self.encoder = encoder(args['past_nsample'], args['window_ndim'], args['latent_ndim'])
-        self.classifier = classifier(args['latent_ndim'])
+        self.encoder = encoder(args.past_nsample, args.window_ndim, args.latent_ndim)
+        self.classifier = classifier(args.latent_ndim)
 
-        self.cov_nsample = args['cov_nsample']
-        self.cls_nsample = args['cls_nsample']
+        self.cov_nsample = args.cov_nsample
+        self.cls_nsample = args.cls_nsample
 
         # --! standard normalization constants of signatures
         self.sig_mean = torch.tensor(0.0, dtype=torch.float32)
@@ -524,13 +551,13 @@ class encoder_training(training_stage):
     def __init__(self, training, args):
         super().__init__(training)
 
-        self.future_encoder = encoder(args['future_nsample'], args['window_ndim'], args['latent_ndim'])
+        self.future_encoder = encoder(args.future_nsample, args.window_ndim, args.latent_ndim)
 
-        self.learning_rate = args['learning_rate']
-        self.temp_lag = args['temp_lag']
-        self.nepoch = args['nepoch']
-        self.alpha = args['alpha']
-        self.beta = args['beta']
+        self.learning_rate = args.learning_rate
+        self.temp_lag = args.temp_lag
+        self.nepoch = args.nepoch
+        self.alpha = args.alpha
+        self.beta = args.beta
 
     def initialize(self):
         model = self.training.model
@@ -621,7 +648,7 @@ class normalization_training(training_stage):
     def __init__(self, training, args):
         super().__init__(training)
 
-        self.nwindow = args['nwindow']
+        self.nwindow = args.nwindow
 
     def initialize(self):
         model = self.training.model
@@ -672,8 +699,8 @@ class classifier_training(training_stage):
     def __init__(self, training, args):
         super().__init__(training)
 
-        self.learning_rate = args['learning_rate']
-        self.nepoch = args['nepoch']
+        self.learning_rate = args.learning_rate
+        self.nepoch = args.nepoch
 
     def initialize(self):
         model = self.training.model
