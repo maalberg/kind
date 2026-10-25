@@ -407,7 +407,7 @@ def make_signatures(z, y=None, window_nsample=16):
     return np.stack(sigs), np.stack(labels) if y is not None else None
 
 
-model_output = namedtuple('model_output', ['embeds', 'sigs', 'scores'])
+model_output = namedtuple('model_output', ['embed', 'sig', 'score'])
 
 
 class model(torch.nn.Module):
@@ -421,45 +421,39 @@ class model(torch.nn.Module):
         self.cov_nsample = args['cov_nsample']
         self.cls_nsample = args['cls_nsample']
 
-        self.sigs_mean = 0.0
-        self.sigs_std = 1.0
-        self.sigs_std_min = torch.tensor(1e-3, dtype=torch.float32)
+        # --! standard normalization constants of signatures
+        self.sig_mean = torch.tensor(0.0, dtype=torch.float32)
+        self.sig_std = torch.tensor(1.0, dtype=torch.float32)
+        self.sig_std_min = torch.tensor(1e-3, dtype=torch.float32)
 
     def forward(self, past):
 
+        # --! encode past window into latent representation
         z = self.encoder(torch.flatten(past, start_dim=-2))
 
-        sigs = self.make_windows(
+        # --! convert latent representation into normalized signatures
+        sig = self.make_windows(
             z,
-            fun=lambda w: torch.linalg.eigvalsh(torch.cov(w.T)),
-            window_nsample=self.cov_nsample)
-        sigs = (sigs - self.sigs_mean) / self.sigs_std
+            window_nsample=self.cov_nsample,
+            window_fun=lambda w: torch.linalg.eigvalsh(torch.cov(w.T)))
+        sig = (sig - self.sig_mean) / self.sig_std
 
-        scores = self.classifier(
+        # --! classify signatures based on their dynamical behavior
+        score = self.classifier(
             torch.transpose(
-                self.make_windows(sigs, window_nsample=self.cls_nsample), -1, -2))
+                self.make_windows(sig, window_nsample=self.cls_nsample), -1, -2))
 
-        return model_output(embeds=z, sigs=sigs, scores=scores)
+        return model_output(embed=z, sig=sig, score=score)
 
-    def make_signatures(self, z, window_nsample=16):
-        nsample = len(z)
-        sigs = []
-
-        for center in range(window_nsample, nsample - window_nsample):
-            window = z[center-window_nsample:center+window_nsample]
-            cov = torch.cov(window.T)
-            eigvals = torch.linalg.eigvalsh(cov)
-            sigs.append(eigvals)
-
-        return torch.stack(sigs)
-
-    def make_windows(self, data, window_nsample=16, fun=lambda w: w):
+    def make_windows(self, traj, window_nsample=16, window_fun=lambda w: w):
+        """
+        Splits trajectory ``traj`` into windows in a sliding-window manner."""
         windows = []
-        nsample = data.shape[0]
+        nsample = traj.shape[0]
 
         for center in range(window_nsample, nsample - window_nsample):
-            window = data[center-window_nsample:center+window_nsample]
-            windows.append(fun(window))
+            window = traj[center-window_nsample:center+window_nsample]
+            windows.append(window_fun(window))
 
         return torch.stack(windows)
 
@@ -474,7 +468,7 @@ class training:
         self.stage_normalize = normalization_training(self, args)
         self.stage_classify = classifier_training(self, args)
 
-        # --! we start with the training of encoder
+        # --! we start with encoder training
         self.stage = self.stage_encode
 
     def fit_next(self):
@@ -528,7 +522,8 @@ class training_stage(interface):
 class encoder_training(training_stage):
 
     def __init__(self, training, args):
-        self.training = training
+        super().__init__(training)
+
         self.future_encoder = encoder(args['future_nsample'], args['window_ndim'], args['latent_ndim'])
 
         self.learning_rate = args['learning_rate']
@@ -549,14 +544,14 @@ class encoder_training(training_stage):
 
     def run(self, dataset):
 
+        print(f'[note]: training encoder model, epochs={self.nepoch}, learning rate={self.learning_rate}')
+
         model_past = self.training.model
         model_future = self.future_encoder
 
         dataloader = torch.utils.data.DataLoader(dataset, batch_size=256, shuffle=False)
         optimizer = torch.optim.Adam(list(model_past.parameters()) + list(model_future.parameters()), lr=self.learning_rate)
         criterion = torch.nn.MSELoss()
-
-        print(f'[note]: training encoder models for {self.nepoch} epochs with {self.learning_rate} learning rate')
 
         for epoch in range(self.nepoch):
             total_loss = 0.0
@@ -570,7 +565,7 @@ class encoder_training(training_stage):
             for past, future, traj_id, center, *_ in dataloader:
 
                 out = model_past(past)
-                z = out.embeds
+                z = out.embed
                 h = model_future(torch.flatten(future, start_dim=1))
 
                 loss_future = criterion(z, h)
@@ -624,7 +619,7 @@ class encoder_training(training_stage):
 class normalization_training(training_stage):
 
     def __init__(self, training, args):
-        self.training = training
+        super().__init__(training)
 
         self.nwindow = args['nwindow']
 
@@ -642,31 +637,40 @@ class normalization_training(training_stage):
 
     def run(self, dataset):
 
+        print(f'[note]: acquiring normalization constants of signatures')
+
         model = self.training.model
 
         # --! extract all past windows from given dataset
         dataloader = torch.utils.data.DataLoader(dataset, batch_size=len(dataset), shuffle=False)
         past, *_ = next(iter(dataloader))
 
-        # --! split windows according to trajectories
-        pasts = torch.stack(torch.split(past, self.nwindow, dim=0))
+        # --! split past windows according to trajectories
+        past = torch.stack(torch.split(past, self.nwindow, dim=0))
 
         # --! convert past trajectory windows into signatures
-        sigs = torch.stack([model(past).sigs for past in pasts], dim=0)
+        sig = torch.stack([model(p).sig for p in past], dim=0)
 
         # --! get per-channel normalization constants
-        sigs_mean = [d.mean() for d in torch.split(sigs, 1, dim=-1)]
-        sigs_std = [torch.maximum(d.std(), model.sigs_std_min) for d in torch.split(sigs, 1, dim=-1)]
+        sig_mean = [d.mean() for d in torch.split(sig, 1, dim=-1)]
+        sig_std = [torch.maximum(d.std(), model.sig_std_min) for d in torch.split(sig, 1, dim=-1)]
+
+        # --! print measured constants
+        sig_mean_print = [d.item() for d in sig_mean]
+        sig_std_print = [d.item() for d in sig_std]
+        print(f'\tmean:\t{", ".join(
+            f"{v:.4f}" for v in sig_mean_print)}\n\tstd:\t{", ".join(
+            f"{v:.4f}" for v in sig_std_print)}\n')
 
         # --! save normalization constants
-        model.sigs_mean = torch.as_tensor(sigs_mean, dtype=torch.float32)
-        model.sigs_std = torch.as_tensor(sigs_std, dtype=torch.float32)
+        model.sig_mean = torch.as_tensor(sig_mean, dtype=torch.float32)
+        model.sig_std = torch.as_tensor(sig_std, dtype=torch.float32)
 
 
 class classifier_training(training_stage):
 
     def __init__(self, training, args):
-        self.training = training
+        super().__init__(training)
 
         self.learning_rate = args['learning_rate']
         self.nepoch = args['nepoch']
@@ -684,6 +688,8 @@ class classifier_training(training_stage):
 
     def run(self, dataset):
 
+        print(f'[note]: training classifier model, epochs={self.nepoch}, learning rate={self.learning_rate}')
+
         model = self.training.model
 
         dataloader = torch.utils.data.DataLoader(
@@ -692,8 +698,6 @@ class classifier_training(training_stage):
             shuffle=False)
         optimizer = torch.optim.Adam(model.parameters(), lr=self.learning_rate)
         criterion = torch.nn.CrossEntropyLoss()
-
-        print(f'[note]: training classifier model for {self.nepoch} epochs with {self.learning_rate} learning rate')
 
         for epoch in range(self.nepoch):
             total_loss = 0.0
@@ -707,7 +711,7 @@ class classifier_training(training_stage):
                 optimizer.zero_grad()
 
                 o = model(past)
-                loss = criterion(o.scores, label)
+                loss = criterion(o.score, label)
 
                 loss.backward()
                 optimizer.step()
