@@ -413,13 +413,12 @@ def make_args_parser():
 
     # --! time series
     parser.add_argument('--window_ndim', type=int, required=True, help='number of dimensions in time series')
-    parser.add_argument('--nwindow', type=int, required=True, help='number of windows in time series')
-    parser.add_argument('--window_nsample', type=int, required=True, help='number of samples in time series window')
+    parser.add_argument('--nwindow', type=int, required=False, default=1024, help='number of windows in time series')
     parser.add_argument('--past_nsample', type=int, required=True, help='number of samples in past window')
-    parser.add_argument('--future_nsample', type=int, required=True, help='number of samples in future window')
+    parser.add_argument('--future_nsample', type=int, required=False, default=32, help='number of samples in future window')
 
     # --! learning representation
-    parser.add_argument('--latent_ndim', type=int, required=True, help='number of dimensions in latent representation')
+    parser.add_argument('--embed_ndim', type=int, required=True, help='number of dimensions in latent representation')
     parser.add_argument('--cov_nsample', type=int, required=True, help='number of samples in covariance half-window w')
     parser.add_argument('--cls_nsample', type=int, required=True, help='number of samples in classification half-window r')
 
@@ -439,21 +438,41 @@ model_output = namedtuple('model_output', ['embed', 'sig', 'score'])
 
 class model(torch.nn.Module):
 
-    def __init__(self, args):
+    def __init__(self, past_nsample, cov_nsample, cls_nsample, window_ndim, embed_ndim):
         super().__init__()
 
-        self.encoder = encoder(args.past_nsample, args.window_ndim, args.latent_ndim)
-        self.classifier = classifier(args.latent_ndim)
+        self.encoder = encoder(past_nsample, window_ndim, embed_ndim)
+        self.classifier = classifier(embed_ndim)
 
-        self.cov_nsample = args.cov_nsample
-        self.cls_nsample = args.cls_nsample
+        self.past_nsample = past_nsample
+        self.cov_nsample = cov_nsample
+        self.cls_nsample = cls_nsample
 
         # --! standard normalization constants of signatures
-        self.sig_mean = torch.tensor(0.0, dtype=torch.float32)
-        self.sig_std = torch.tensor(1.0, dtype=torch.float32)
-        self.sig_std_min = torch.tensor(1e-3, dtype=torch.float32)
+        #
+        # --! we register constants as buffers so that they are saved with model state
+        self.register_buffer('sig_mean', torch.zeros(embed_ndim, dtype=torch.float32))
+        self.register_buffer('sig_std', torch.ones(embed_ndim, dtype=torch.float32))
+
+        # --! standard normalization constants of input data
+        #
+        # --! we register constants as buffers so that they are saved with model state
+        self.register_buffer('in_mean', torch.zeros(window_ndim, dtype=torch.float32))
+        self.register_buffer('in_std', torch.ones(window_ndim, dtype=torch.float32))
 
     def forward(self, past):
+        """
+        Runs model's forward pass.
+
+        Required parameters:
+            past    3d torch tensor with ``past`` windows of a trajectory shaped as [npast, past_nsample, nchan]
+
+        Returns:
+            score   2d torch tensor with classifier scores shaped as [nscore, 2]
+        """
+
+        # --! normalize input data
+        past = (past - self.in_mean) / self.in_std
 
         # --! encode past window into latent representation
         z = self.encoder(torch.flatten(past, start_dim=-2))
@@ -463,6 +482,8 @@ class model(torch.nn.Module):
             z,
             window_nsample=self.cov_nsample,
             window_fun=lambda w: torch.linalg.eigvalsh(torch.cov(w.T)))
+
+        # --! normalize signatures
         sig = (sig - self.sig_mean) / self.sig_std
 
         # --! classify signatures based on their dynamical behavior
@@ -473,8 +494,6 @@ class model(torch.nn.Module):
         return model_output(embed=z, sig=sig, score=score)
 
     def make_windows(self, traj, window_nsample=16, window_fun=lambda w: w):
-        """
-        Splits trajectory ``traj`` into windows in a sliding-window manner."""
         windows = []
         nsample = traj.shape[0]
 
@@ -483,6 +502,39 @@ class model(torch.nn.Module):
             windows.append(window_fun(window))
 
         return torch.stack(windows)
+
+    def make_inputs(self, trajectories):
+        """
+        Makes model inputs from given ``trajectories``.
+        The ``trajectories`` are split into past windows of size past_nsample in a sliding window fashion.
+
+        Required parameters:
+            trajectories    3d torch tensor with shape [ntraj, traj_nsample, nchan]
+
+        Returns:
+            inputs          4d torch tensor with shape [ntraj, npast, past_nsample, nchan]
+        """
+        return trajectories.unfold(1, self.past_nsample, 1).transpose(-1, -2)
+
+    def align_labels(self, labels):
+        """
+        Aligns ``labels`` with classifier scores.
+        The number of ``labels`` is expected to match the number of trajectory samples.
+        The number of aligned labels will match the number of rows in the scores.
+        This method omits future window length when calculating the position of the last labeled sample in the trajectories.
+
+        Required parameters:
+            labels          2d torch tensor shaped as [ntraj, traj_nsample]
+
+        Returns:
+            aligned_labels  2d torch tensor shared as [ntraj, nscore]
+        """
+
+        w, r = self.cov_nsample, self.cls_nsample
+        first = self.past_nsample + w + r
+        last = labels.shape[1] - w - r + 1
+
+        return labels[:, first:last]
 
 
 class training:
@@ -551,7 +603,7 @@ class encoder_training(training_stage):
     def __init__(self, training, args):
         super().__init__(training)
 
-        self.future_encoder = encoder(args.future_nsample, args.window_ndim, args.latent_ndim)
+        self.future_encoder = encoder(args.future_nsample, args.window_ndim, args.embed_ndim)
 
         self.learning_rate = args.learning_rate
         self.temp_lag = args.temp_lag
@@ -576,6 +628,9 @@ class encoder_training(training_stage):
         model_past = self.training.model
         model_future = self.future_encoder
 
+        in_mean = model_past.in_mean
+        in_std = model_past.in_std
+
         dataloader = torch.utils.data.DataLoader(dataset, batch_size=256, shuffle=False)
         optimizer = torch.optim.Adam(list(model_past.parameters()) + list(model_future.parameters()), lr=self.learning_rate)
         criterion = torch.nn.MSELoss()
@@ -591,8 +646,12 @@ class encoder_training(training_stage):
             # --! comes after the first four.
             for past, future, traj_id, center, *_ in dataloader:
 
+                # --! past data is normalized inside model's forward
                 out = model_past(past)
                 z = out.embed
+
+                # --! we normalize future data manually here
+                future = (future - in_mean) / in_std
                 h = model_future(torch.flatten(future, start_dim=1))
 
                 loss_future = criterion(z, h)
@@ -649,6 +708,7 @@ class normalization_training(training_stage):
         super().__init__(training)
 
         self.nwindow = args.nwindow
+        self.sig_std_min = torch.tensor(1e-3, dtype=torch.float32)
 
     def initialize(self):
         model = self.training.model
@@ -680,7 +740,7 @@ class normalization_training(training_stage):
 
         # --! get per-channel normalization constants
         sig_mean = [d.mean() for d in torch.split(sig, 1, dim=-1)]
-        sig_std = [torch.maximum(d.std(), model.sig_std_min) for d in torch.split(sig, 1, dim=-1)]
+        sig_std = [torch.maximum(d.std(), self.sig_std_min) for d in torch.split(sig, 1, dim=-1)]
 
         # --! print measured constants
         sig_mean_print = [d.item() for d in sig_mean]
